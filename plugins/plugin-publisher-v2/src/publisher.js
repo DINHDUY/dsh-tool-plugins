@@ -12,24 +12,31 @@
  *
  * - `preparePublish` reads and validates everything (folder compliance,
  *   package-name uniqueness, credential, repository name, generated
- *   documents) and returns the exact plan — no writes happen on GitHub.
- * - `publishPlugin` re-validates through the same plan builder, creates the
- *   repository when missing, and pushes the workspace through the git data
- *   API — as one commit — then optionally enables GitHub Pages for the
- *   generated `docs/` showcase.
+ *   documents) and returns the exact plan — no writes happen on GitHub. When
+ *   the target branch already exists it pulls the remote workspace tree, so
+ *   the plan's generated documents match what an update would render.
+ * - `publishPlugin` re-validates through the same local input reader and
+ *   plan builder, creates the repository when missing, pulls the branch tree
+ *   before building the plan, pushes the workspace through the git data API —
+ *   as one commit — then optionally enables GitHub Pages for the generated
+ *   `docs/` showcase.
  *
  * Pushing is always a single-commit operation, whatever the repository state:
  *
  * - existing branch: the branch tree is pulled, the selection is merged over
- *   it (unchanged files reuse the remote blob/tree shas), and the delta lands
- *   as one commit whose parent is the current head (`refreshWorkspaceOnce`).
+ *   it (unchanged files reuse the remote blob/tree shas), the generated
+ *   workspace documents are rendered from the merged plugin inventory — so
+ *   publishing a subset keeps every previously published plugin listed — and
+ *   the delta lands as one commit whose parent is the current head
+ *   (`refreshWorkspaceOnce`).
  * - brand-new empty repository: GitHub answers every git-database call with
  *   409 "Git Repository is empty" until the repository has its first commit,
  *   so one seed file goes through the contents API and the rest of the
  *   workspace is merged over that commit through the git data API — at most
  *   two commits in total instead of one commit per file.
  *
- * Both phases share `buildPublishPlan`, so the prepared plan and the pushed
+ * Both phases share the same local input reader, repository target resolver,
+ * remote tree puller, and plan builder, so the prepared plan and the pushed
  * commit can never diverge. The credential is supplied per call by the Host
  * entry; this module never stores it.
  */
@@ -51,11 +58,12 @@ import {
   getBranchSha,
   getCommitTree,
   listTreeRecursive,
+  getBlob,
   updateRef,
   putFile,
   enablePages,
 } from './github.js';
-import { inspectFolder, collectPluginFiles, readManifest } from './bundle-scan.js';
+import { inspectFolder, collectPluginFiles, readManifest, gameHintOf } from './bundle-scan.js';
 import {
   renderWorkspaceReadme,
   renderGitignore,
@@ -235,21 +243,16 @@ async function readClientSource(entry) {
 // ---------------------------------------------------------------------------
 
 /**
- * Validate every input and build the exact workspace file set to push.
- * Shared by the prepare and publish phases so both see identical content.
- *
- * Everything that can fail on the local side (compliance, package-name
- * uniqueness, workspace directory naming) is validated before any network
- * call, so the panel gets precise errors without spending a rate-limited
- * GitHub request.
+ * Validate every local input and read the selected folders. Everything here
+ * runs before the first network call, so the panel gets precise errors
+ * (folder compliance, package-name uniqueness, workspace directory naming)
+ * without spending a rate-limited GitHub request.
  */
-async function buildPublishPlan(args, config, signal) {
+async function readLocalInputs(args) {
   const token = tokenOf(args);
   const paths = pathsOf(args);
   const options = optionsOf(args);
-  const apiBase = config.apiBase;
 
-  // 1. Folder compliance, manifests, workspace layout (filesystem only).
   /** @type {Array<{ folder: string, dir: string, manifest: object, collected: object, report: object }>} */
   const entries = [];
   /** @type {string[]} */
@@ -284,27 +287,114 @@ async function buildPublishPlan(args, config, signal) {
     const collected = await collectPluginFiles(path, manifest.files);
     entries.push({ folder: path, dir, manifest, collected, report });
   }
+  return { token, paths, options, entries, layoutWarnings };
+}
 
-  // 2. Credential and default owner (first network call).
-  let verified;
-  try {
-    verified = await verifyToken({ apiBase, token, signal });
-  } catch (err) {
-    if (err instanceof GitHubError) {
-      throw new PublisherError(err.message, { status: err.status, payload: { rateResetAt: err.rateResetAt } });
-    }
-    throw err;
-  }
-  const account = verified.account;
+/**
+ * Resolve the publish target against GitHub: the owner (explicit or the
+ * verified account), the repository name, and — when the repository exists —
+ * its default branch plus the state of the target branch ('exists', 'missing',
+ * or 'empty').
+ */
+async function resolveRepoTarget({ apiBase, token, account, options, signal }) {
   const owner = options.owner !== '' ? options.owner : account.login;
-
-  // 3. Repository name: explicit, else the official `<owner>-dsh-plugins`.
   const repo = options.repo !== '' ? options.repo : defaultRepoName(owner);
   if (!REPO_NAME.test(repo)) {
     throw new PublisherError(`the repository name "${repo}" is not valid; set one explicitly`);
   }
+  const existing = await getRepo({ apiBase, token, owner, repo, signal });
+  let defaultBranch = null;
+  let branch = null;
+  if (existing !== null) {
+    if (typeof existing.default_branch === 'string' && existing.default_branch !== '') defaultBranch = existing.default_branch;
+    branch = await branchState({ apiBase, token, owner, repo, branch: options.branch, signal });
+  }
+  return { owner, repo, existing, defaultBranch, branch };
+}
 
-  // 4. Workspace file set: pnpm-workspace.yaml + every plugin under plugins/.
+/**
+ * Pull the remote workspace tree of an existing branch (git-pull semantics):
+ * the head commit, the full recursive listing classified into file leaves and
+ * subtree shas, and an inventory of the plugin packages the branch already
+ * carries. Returns null when the branch has no head commit.
+ */
+async function pullWorkspaceTree({ apiBase, token, owner, repo, branch, signal }) {
+  const headSha = await getBranchSha({ apiBase, token, owner, repo, branch, signal });
+  if (headSha === null) return null;
+  const remoteTreeSha = await getCommitTree({ apiBase, token, owner, repo, sha: headSha, signal });
+  const remoteEntries = await listTreeRecursive({ apiBase, token, owner, repo, tree: remoteTreeSha, signal });
+  /** @type {Map<string, { mode: string, type: string, sha: string }>} */
+  const remoteLeaves = new Map();
+  /** @type {Map<string, string>} */
+  const remoteTreeShas = new Map();
+  for (const entry of remoteEntries) {
+    if (typeof entry.path !== 'string' || typeof entry.sha !== 'string') continue;
+    if (entry.type === 'tree') remoteTreeShas.set(entry.path, entry.sha);
+    else remoteLeaves.set(entry.path, entry);
+  }
+  const inventory = await remotePluginInventory({ apiBase, token, owner, repo, remoteLeaves, signal });
+  return { headSha, remoteTreeSha, remoteLeaves, remoteTreeShas, inventory };
+}
+
+/**
+ * Summarize the plugin packages a remote branch already carries under
+ * plugins/: read each package.json blob and derive the same summary shape the
+ * local scan produces, so the generated documents can merge remote and
+ * selected plugins into one inventory. A remote package counts as playable
+ * only when the branch actually carries docs/games/<dir>/{index.html,game.js}
+ * — those files survive the merge, so the index keeps linking to them.
+ */
+async function remotePluginInventory({ apiBase, token, owner, repo, remoteLeaves, signal }) {
+  const dirs = new Set();
+  for (const path of remoteLeaves.keys()) {
+    const match = path.match(/^plugins\/([^/]+)\//);
+    if (match !== null) dirs.add(match[1]);
+  }
+  const summaries = [];
+  for (const dir of [...dirs].sort()) {
+    const pkgLeaf = remoteLeaves.get(`plugins/${dir}/package.json`);
+    if (pkgLeaf === undefined) continue; // not a bundle package; its files are still kept
+    try {
+      const content = await getBlob({ apiBase, token, owner, repo, sha: pkgLeaf.sha, signal });
+      const manifest = JSON.parse(content.toString('utf8'));
+      if (manifest === null || typeof manifest !== 'object') continue;
+      const dsh = manifest.dsh !== null && typeof manifest.dsh === 'object' ? manifest.dsh : null;
+      summaries.push({
+        dir,
+        name: typeof manifest.name === 'string' && manifest.name !== '' ? manifest.name : dir,
+        version: typeof manifest.version === 'string' && manifest.version !== '' ? manifest.version : '0.0.0',
+        description: typeof manifest.description === 'string' ? manifest.description.trim() : '',
+        hasClient: dsh !== null && dsh.client !== null && typeof dsh.client === 'object',
+        gameHint: gameHintOf(manifest),
+        playable: remoteLeaves.has(`docs/games/${dir}/index.html`) && remoteLeaves.has(`docs/games/${dir}/game.js`),
+      });
+    } catch {
+      // An unreadable or invalid remote manifest: the directory stays in the
+      // workspace (the merge keeps its files) but drops out of the summaries.
+    }
+  }
+  return summaries;
+}
+
+/**
+ * Build the exact workspace file set to push. Purely local: every network
+ * phase (credential verification, repository target, remote tree pull)
+ * happens before this call, and `remoteState` carries the pulled branch
+ * state (null when there is nothing to merge into — a missing repository, a
+ * missing branch, or an empty one).
+ *
+ * When a remote inventory is present, the generated workspace documents are
+ * rendered from the MERGED plugin list (git-merge semantics): the selection
+ * overrides the same workspace directory — a republished plugin only changes
+ * its own files — and every other remote package is kept and listed.
+ * Publishing a subset of the workspace therefore never erases previously
+ * published plugins from the README or the Pages index.
+ */
+async function buildWorkspacePlan(local, account, target, remoteState) {
+  const { token, options, entries, layoutWarnings } = local;
+  const { owner, repo } = target;
+
+  // 1. Workspace file set: pnpm-workspace.yaml + every plugin under plugins/.
   /** @type {Map<string, Buffer>} */
   const files = new Map();
   for (const entry of entries) {
@@ -338,7 +428,7 @@ async function buildPublishPlan(args, config, signal) {
     });
   }
 
-  // 5. Pre-compute which plugins get a playable page (Pages showcase only),
+  // 2. Pre-compute which plugins get a playable page (Pages showcase only),
   //    so the README can reference them before the docs files exist.
   const playableSources = [];
   if (options.pages) {
@@ -351,17 +441,38 @@ async function buildPublishPlan(args, config, signal) {
     }
   }
 
-  // The full planned layout, for the README's workspace tree: plugin files,
-  // the workspace file, plus every generated document this run will add.
-  const plannedPaths = [...files.keys()];
-  if (options.readme) plannedPaths.push('README.md');
-  if (options.license !== 'none') plannedPaths.push('LICENSE');
-  if (options.gitignore) plannedPaths.push('.gitignore');
+  // 3. Merge the remote inventory with the selection: a selected folder
+  //    overrides the same workspace directory (a republished plugin keeps its
+  //    slot), every other remote package stays listed, and a remote playable
+  //    page survives the merge, so it keeps its Play link.
+  const summariesByDir = new Map();
+  if (remoteState !== null) {
+    for (const summary of remoteState.inventory) summariesByDir.set(summary.dir, summary);
+  }
+  for (const summary of pluginSummaries) {
+    const existing = summariesByDir.get(summary.dir);
+    summariesByDir.set(summary.dir, existing !== undefined ? { ...summary, playable: summary.playable || existing.playable } : summary);
+  }
+  const mergedSummaries = [...summariesByDir.values()].sort((a, b) => a.dir.localeCompare(b.dir));
+  const selectedDirs = new Set(pluginSummaries.map((summary) => summary.dir));
+  const keptRemote = mergedSummaries.filter((summary) => !selectedDirs.has(summary.dir));
+
+  // 4. The full planned layout, for the README's workspace tree: every file
+  //    the merged workspace will carry — remote files included, so the tree
+  //    shows the plugins this publish keeps — plus the generated documents.
+  const generatedPaths = [];
+  if (options.readme) generatedPaths.push('README.md');
+  if (options.license !== 'none') generatedPaths.push('LICENSE');
+  if (options.gitignore) generatedPaths.push('.gitignore');
   if (options.pages) {
     for (const { entry } of playableSources) {
-      plannedPaths.push(`docs/games/${entry.dir}/game.js`, `docs/games/${entry.dir}/index.html`);
+      generatedPaths.push(`docs/games/${entry.dir}/game.js`, `docs/games/${entry.dir}/index.html`);
     }
-    plannedPaths.push('docs/index.html');
+    generatedPaths.push('docs/index.html');
+  }
+  const plannedPaths = new Set([...files.keys(), ...generatedPaths]);
+  if (remoteState !== null) {
+    for (const path of remoteState.remoteLeaves.keys()) plannedPaths.add(path);
   }
 
   if (options.readme) {
@@ -373,8 +484,8 @@ async function buildPublishPlan(args, config, signal) {
         description: options.description !== '' ? options.description : firstDescription,
         licenseLabel: options.license === 'none' ? '' : licenseLabel(options.license),
         pagesUrl: options.pages ? pagesUrl(owner, repo) : null,
-        plugins: pluginSummaries,
-        filePaths: plannedPaths,
+        plugins: mergedSummaries,
+        filePaths: [...plannedPaths],
       }),
     );
   }
@@ -385,8 +496,9 @@ async function buildPublishPlan(args, config, signal) {
     addGenerated('.gitignore', renderGitignore());
   }
 
-  // 6. GitHub Pages showcase: workspace index + one playable page per
-  //    detected game plugin that carries a client.
+  // 5. GitHub Pages showcase: workspace index + one playable page per
+  //    detected game plugin that carries a client. The index lists the merged
+  //    inventory, so previously published plugins keep their cards.
   if (options.pages) {
     for (const { entry, summary, gameSource } of playableSources) {
       const iconSvg = await readIconSvg(entry);
@@ -413,14 +525,18 @@ async function buildPublishPlan(args, config, signal) {
         repo,
         description: options.description !== '' ? options.description : firstDescription,
         pagesUrl: pagesUrl(owner, repo),
-        plugins: pluginSummaries,
+        plugins: mergedSummaries,
       }),
     );
   }
 
   let totalBytes = 0;
   for (const buf of files.values()) totalBytes += buf.length;
-  return { token, options, apiBase, account, owner, repo, entries, pluginSummaries, files, generated, layoutWarnings, totalBytes };
+  const notes = [];
+  if (keptRemote.length > 0) {
+    notes.push(`the branch already carries ${keptRemote.length} plugin${keptRemote.length === 1 ? '' : 's'} outside this selection (${keptRemote.map((summary) => summary.dir).join(', ')}); kept in the workspace and listed in the README${options.pages ? ' and the Pages index' : ''}`);
+  }
+  return { token, options, account, owner, repo, entries, pluginSummaries, mergedSummaries, keptRemote, files, generated, layoutWarnings, notes, totalBytes };
 }
 
 // ---------------------------------------------------------------------------
@@ -429,12 +545,36 @@ async function buildPublishPlan(args, config, signal) {
 
 /**
  * Validate everything and return the exact plan without writing to GitHub.
+ * When the target branch already exists, the remote workspace tree is pulled
+ * so the plan's generated documents match what an update would render: the
+ * merged plugin inventory, selection included.
  * @param {object} args - { token, paths|path, owner?, repo?, description?, branch?, license?, isPrivate?, pages?, readme?, gitignore?, update? }
  * @param {{ apiBase: string }} config
  * @param {AbortSignal} [signal]
  */
 export async function preparePublish(args, config, signal) {
-  const p = await buildPublishPlan(args, config, signal);
+  const local = await readLocalInputs(args);
+  const { token, options } = local;
+  const apiBase = config.apiBase;
+
+  // Credential (first network call), then the target repository and — when
+  // the target branch already exists — the remote workspace state the
+  // generated documents must be merged with.
+  let verified;
+  try {
+    verified = await verifyToken({ apiBase, token, signal });
+  } catch (err) {
+    if (err instanceof GitHubError) {
+      throw new PublisherError(err.message, { status: err.status, payload: { rateResetAt: err.rateResetAt } });
+    }
+    throw err;
+  }
+  const target = await resolveRepoTarget({ apiBase, token, account: verified.account, options, signal });
+  const remoteState = target.branch === 'exists'
+    ? await pullWorkspaceTree({ apiBase, token, owner: target.owner, repo: target.repo, branch: options.branch, signal })
+    : null;
+
+  const p = await buildWorkspacePlan(local, verified.account, target, remoteState);
   const skipped = p.entries.flatMap((entry) =>
     entry.collected.skipped.map((item) => ({ path: `plugins/${entry.dir}/${item.path}`, reason: item.reason })),
   );
@@ -471,9 +611,11 @@ export async function preparePublish(args, config, signal) {
       generated: p.generated,
       skipped,
       totalBytes: p.totalBytes,
+      keptRemote: p.keptRemote.map((summary) => ({ dir: summary.dir, name: summary.name, version: summary.version })),
     },
     warnings: [
       ...p.layoutWarnings,
+      ...p.notes,
       ...p.entries.flatMap((entry) => entry.report.warnings),
       ...p.account.warnings ?? [],
     ],
@@ -488,19 +630,37 @@ export async function preparePublish(args, config, signal) {
  * Create (when missing) or refresh the workspace repository, push the file
  * set as a single commit, and optionally enable GitHub Pages. Refuses to
  * overwrite a branch that already has commits unless the update option asks
- * for an in-place refresh: the update pulls the branch tree, merges the
- * selection over it, and appends one commit through the git data API. A
- * brand-new empty repository receives one seed file through the contents API
- * (the only call GitHub accepts there) and merges the rest the same way.
+ * for an in-place refresh: the update pulls the branch tree first (git-pull
+ * semantics), renders the generated workspace documents from the merged
+ * plugin inventory so previously published plugins stay listed (git-merge
+ * semantics), merges the selection over the remote tree, and appends one
+ * commit through the git data API. A brand-new empty repository receives one
+ * seed file through the contents API (the only call GitHub accepts there) and
+ * merges the rest the same way.
  * @param {object} args - same shape as preparePublish
  * @param {{ apiBase: string }} config
  * @param {AbortSignal} [signal]
  * @param {(done: number, total: number) => void} [onProgress]
  */
 export async function publishPlugin(args, config, signal, onProgress) {
-  const p = await buildPublishPlan(args, config, signal);
-  const { token, options, apiBase, account, owner, repo, files } = p;
+  const local = await readLocalInputs(args);
+  const { token, options, entries } = local;
+  const apiBase = config.apiBase;
   const branch = options.branch;
+
+  // Credential (first network call), then the target repository.
+  let verified;
+  try {
+    verified = await verifyToken({ apiBase, token, signal });
+  } catch (err) {
+    if (err instanceof GitHubError) {
+      throw new PublisherError(err.message, { status: err.status, payload: { rateResetAt: err.rateResetAt } });
+    }
+    throw err;
+  }
+  const account = verified.account;
+  const target = await resolveRepoTarget({ apiBase, token, account, options, signal });
+  const { owner, repo } = target;
 
   // Repository: create when missing; leave an existing history alone unless
   // the update option asks for an in-place refresh. An empty repository (no
@@ -508,22 +668,28 @@ export async function publishPlugin(args, config, signal, onProgress) {
   // every git-database call on it with 409 "Git Repository is empty". Its
   // first content therefore goes through the contents API, which initializes
   // the repository and creates the branch.
-  const existing = await getRepo({ apiBase, token, owner, repo, signal });
-  let defaultBranch = null;
+  let defaultBranch = target.defaultBranch;
   let viaContents = false;
   let updateMode = false;
-  if (existing !== null) {
-    if (typeof existing.default_branch === 'string' && existing.default_branch !== '') defaultBranch = existing.default_branch;
-    const state = await branchState({ apiBase, token, owner, repo, branch, signal });
-    if (state === 'exists') {
+  let remoteState = null;
+  if (target.existing !== null) {
+    if (target.branch === 'exists') {
       if (!options.update) {
         throw new PublisherError(`the repository ${owner}/${repo} already has commits on "${branch}"; turn on the update option to refresh it in place, or publish to another repository`, {
           payload: { url: installUrl(owner, repo) },
         });
       }
       updateMode = true;
+      // Pull the branch tree BEFORE the plan is built: the generated
+      // workspace documents (README, Pages index) are rendered from the
+      // merged plugin inventory, so publishing a subset of the workspace can
+      // never erase previously published plugins from the documents.
+      remoteState = await pullWorkspaceTree({ apiBase, token, owner, repo, branch, signal });
+      if (remoteState === null) {
+        throw new PublisherError(`the branch ${branch} of ${owner}/${repo} disappeared while publishing`);
+      }
     }
-    viaContents = state === 'empty';
+    viaContents = target.branch === 'empty';
   } else {
     let created = null;
     try {
@@ -533,7 +699,7 @@ export async function publishPlugin(args, config, signal, onProgress) {
         owner,
         selfOwner: account.login,
         name: repo,
-        description: options.description !== '' ? options.description : p.pluginSummaries[0].description,
+        description: options.description !== '' ? options.description : entries[0].report.meta.description,
         isPrivate: options.isPrivate,
         signal,
       });
@@ -551,6 +717,10 @@ export async function publishPlugin(args, config, signal, onProgress) {
     viaContents = true;
   }
 
+  // The exact file set, rendered against the pulled remote state.
+  const p = await buildWorkspacePlan(local, account, target, remoteState);
+  const { files } = p;
+
   // Push the workspace — always as a single commit. An update merges the
   // selection into the existing branch tree through the git data API; a
   // brand-new empty repository gets one seed file through the contents API
@@ -564,7 +734,9 @@ export async function publishPlugin(args, config, signal, onProgress) {
   let effectiveBranch = branch;
   let updatedFiles = files.size;
   if (updateMode) {
-    const refresh = await refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files, message: commitMessage, signal, onProgress });
+    // `remoteState` was pulled before the plan was built, so the merged
+    // documents and the merged tree come from the same branch snapshot.
+    const refresh = await refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files, message: commitMessage, remoteState, signal, onProgress });
     commitSha = refresh.commitSha;
     updatedFiles = refresh.updated;
   } else if (viaContents) {
@@ -585,6 +757,11 @@ export async function publishPlugin(args, config, signal, onProgress) {
       commitSha = seed.commit.sha;
     }
     if (sorted.length > 1) {
+      // The seed created the branch: pull it back and merge the rest over it.
+      const seededState = await pullWorkspaceTree({ apiBase, token, owner, repo, branch: effectiveBranch, signal });
+      if (seededState === null) {
+        throw new PublisherError(`the branch ${effectiveBranch} of ${owner}/${repo} disappeared while publishing`);
+      }
       const refresh = await refreshWorkspaceOnce({
         apiBase,
         token,
@@ -593,6 +770,7 @@ export async function publishPlugin(args, config, signal, onProgress) {
         branch: effectiveBranch,
         files,
         message: `Add the ${owner}/${repo} workspace content via DeepSeek Harness plugin-publisher-v2`,
+        remoteState: seededState,
         signal,
         onProgress,
       });
@@ -660,6 +838,7 @@ export async function publishPlugin(args, config, signal, onProgress) {
     },
     warnings: [
       ...p.layoutWarnings,
+      ...p.notes,
       ...p.entries.flatMap((entry) => entry.report.warnings),
       ...account.warnings ?? [],
     ],
@@ -672,45 +851,36 @@ export async function publishPlugin(args, config, signal, onProgress) {
 
 /**
  * Refresh an existing branch in place as ONE commit through the git data API:
- * pull the branch head and its full recursive tree, merge the planned
- * workspace files over it, upload only the blobs that actually changed
- * (unchanged files reuse the remote blob and tree shas), create a single
- * commit whose parent is the current head, and fast-forward the branch ref.
+ * merge the planned workspace files over the pulled branch state, upload only
+ * the blobs that actually changed (unchanged files reuse the remote blob and
+ * tree shas), create a single commit whose parent is the current head, and
+ * fast-forward the branch ref.
  *
- * This is the "pull, add the selection, push once" path: nothing is written
- * until the remote tree has been read, and the whole merge — the selection
- * plus every remote file the selection does not carry — lands as one appended
- * commit. History is never rewritten, and files the current selection does
- * not carry are kept, so a workspace can accumulate plugins across publishes.
+ * This is the "pull, add the selection, push once" path: `remoteState` is the
+ * branch tree pulled BEFORE the plan was built (git-pull semantics), so the
+ * merged documents and the merged tree come from the same branch snapshot;
+ * nothing is written until that state has been read, and the whole merge —
+ * the selection plus every remote file the selection does not carry — lands
+ * as one appended commit. History is never rewritten, and files the current
+ * selection does not carry are kept, so a workspace can accumulate plugins
+ * across publishes.
  *
  * @param {object} params
  * @param {Map<string, Buffer>} params.files - the planned workspace file set
  * @param {string} params.message - commit message for the merge commit
+ * @param {{ headSha: string, remoteLeaves: Map<string, { mode: string, type: string, sha: string }>, remoteTreeShas: Map<string, string> }} params.remoteState - the pulled branch state
  * @param {(done: number, total: number) => void} [params.onProgress]
  * @returns {Promise<{ commitSha: string | null, updated: number, unchanged: number }>}
  *   `commitSha` is null when nothing changed (no commit was created).
  */
-async function refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files, message, signal, onProgress }) {
-  // 1. Pull the branch state: head commit and its full recursive tree.
-  const headSha = await getBranchSha({ apiBase, token, owner, repo, branch, signal });
-  if (headSha === null) {
+async function refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files, message, remoteState, signal, onProgress }) {
+  if (remoteState === null) {
     throw new PublisherError(`the branch ${branch} of ${owner}/${repo} disappeared while publishing`);
   }
-  const remoteTreeSha = await getCommitTree({ apiBase, token, owner, repo, sha: headSha, signal });
-  const remoteEntries = await listTreeRecursive({ apiBase, token, owner, repo, tree: remoteTreeSha, signal });
+  const { headSha, remoteLeaves, remoteTreeShas } = remoteState;
 
-  // 2. Classify: every planned file either matches the branch (the remote
-  //    entry is kept untouched) or joins the change set.
-  /** @type {Map<string, { mode: string, type: string, sha: string }>} remote leaf entries by path */
-  const remoteLeaves = new Map();
-  /** @type {Map<string, string>} remote subtree sha by directory path */
-  const remoteTreeShas = new Map();
-  for (const entry of remoteEntries) {
-    if (typeof entry.path !== 'string' || typeof entry.sha !== 'string') continue;
-    if (entry.type === 'tree') remoteTreeShas.set(entry.path, entry.sha);
-    else remoteLeaves.set(entry.path, entry);
-  }
-
+  // Classify: every planned file either matches the branch (the remote
+  // entry is kept untouched) or joins the change set.
   const sorted = [...files.keys()].sort();
   const total = sorted.length;
   /** @type {Array<{ path: string, content: Buffer }>} */
@@ -731,14 +901,14 @@ async function refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files
     return { commitSha: null, updated: 0, unchanged };
   }
 
-  // 3. Upload only the blobs that actually changed.
+  // Upload only the blobs that actually changed.
   /** @type {Map<string, string>} path -> new blob sha */
   const newBlobShas = new Map();
   for (const { path, content } of changed) {
     newBlobShas.set(path, await createBlob({ apiBase, token, owner, repo, content, signal }));
   }
 
-  // 4. Build the merged tree: start from every remote leaf (kept verbatim, so
+  // Build the merged tree: start from every remote leaf (kept verbatim, so
   //    remote-only files and their modes survive), overlay the change set.
   //    A directory whose subtree holds no change keeps its remote tree sha.
   const root = { dirs: new Map(), files: new Map() };
@@ -779,7 +949,7 @@ async function refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files
     markPathDirty(path);
   }
 
-  // 5. Upload bottom-up: directories present on the remote with no change
+  // Upload bottom-up: directories present on the remote with no change
   //    anywhere inside reuse their remote tree sha; the rest are recreated
   //    from their merged children.
   const mustRecreate = (dirPath) => {
@@ -806,7 +976,7 @@ async function refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files
   }
   const tree = await buildTree(root, '');
 
-  // 6. One commit on top of the current head, then fast-forward the branch.
+  // One commit on top of the current head, then fast-forward the branch.
   const commit = await createCommit({ apiBase, token, owner, repo, message, tree, parents: [headSha], signal });
   await updateRef({ apiBase, token, owner, repo, branch, sha: commit.sha, signal });
   return { commitSha: commit.sha, updated: changed.length, unchanged };

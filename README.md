@@ -1,6 +1,6 @@
 # DINHDUY/dsh-tool-plugins
 
-Plainmark (Markdown) editor: single in-place panel with continuous rendering and Markdown/HTML/PDF export
+Publishes one or more local DeepSeek Harness plugin folders to a single GitHub repository laid out as an official pnpm workspace (plugins/<name>/ per bundle), which anyone can install with the repository URL plus a subdirectory spec.
 
 A pnpm workspace of DeepSeek Harness plugin bundles. Every folder under `plugins/` is an independent bundle package: it carries its own `package.json` (declaring `dsh.bundle.patch`), its `cordis.patch.yml`, and its sources.
 
@@ -11,7 +11,7 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 1. Open DeepSeek Harness and go to **Plugins** (the Plugin Manager).
 2. Choose **Add plugin** and paste the plugin's install spec:
 
-   - **dsh-plugin-plainmark** v1.0.0 — `github:DINHDUY/dsh-tool-plugins#path:/plugins/dsh-plugin-plainmark`
+   - **@local/plugin-publisher-v2** v2.0.0 — `github:DINHDUY/dsh-tool-plugins#path:/plugins/plugin-publisher-v2`
 
    The plain repository URL https://github.com/DINHDUY/dsh-tool-plugins lists every plugin; the spec above selects one package inside the workspace.
 
@@ -19,42 +19,39 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 
 ## Plugins
 
-### dsh-plugin-plainmark v1.0.0
+### @local/plugin-publisher-v2 v2.0.0
 
-Plainmark (Markdown) editor: single in-place panel with continuous rendering and Markdown/HTML/PDF export
+Publishes one or more local DeepSeek Harness plugin folders to a single GitHub repository laid out as an official pnpm workspace (plugins/<name>/ per bundle), which anyone can install with the repository URL plus a subdirectory spec.
 
-- **Directory:** `plugins/dsh-plugin-plainmark/`
+- **Directory:** `plugins/plugin-publisher-v2/`
 - **Type:** Web panel bundle (Host + Client)
-- **Install:** `github:DINHDUY/dsh-tool-plugins#path:/plugins/dsh-plugin-plainmark`
+- **Install:** `github:DINHDUY/dsh-tool-plugins#path:/plugins/plugin-publisher-v2`
 
 ## Workspace layout
 
 - plugins/
-  - dsh-plugin-plainmark/
+  - plugin-publisher-v2/
     - locale/
       - en.json
       - zh.json
+    - src/
+      - bundle-scan.js
+      - config-schema.js
+      - github.js
+      - publisher.js
+      - repo-content.js
     - client.js
-    - client.katex.js
-    - client.mermaid.js
     - cordis.patch.yml
     - icon.svg
     - index.js
-    - LICENSE-katex.txt
-    - LICENSE-mermaid.txt
     - package.json
 - .gitignore
-- LICENSE
 - pnpm-workspace.yaml
 - README.md
 
 ## Working on this workspace
 
 The repository is an official pnpm workspace: run `pnpm install` at the root to link every `plugins/*` package, and `pnpm -C plugins/<name> …` to work on one bundle.
-
-## License
-
-Released under the MIT.
 
 ---
 

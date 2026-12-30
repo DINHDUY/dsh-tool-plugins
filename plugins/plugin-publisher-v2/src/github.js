@@ -342,6 +342,27 @@ export async function createBlob({ apiBase, token, owner, repo, content, signal 
   return response.data.sha;
 }
 
+/**
+ * Read one blob's raw content by sha (`GET /git/blobs/<sha>`). The response
+ * carries base64 content by default; it is decoded to a Buffer here. Used to
+ * read the manifests of the plugin packages a branch already carries, so the
+ * generated workspace documents can be rendered from the merged state.
+ */
+export async function getBlob({ apiBase, token, owner, repo, sha, signal }) {
+  const response = await request({
+    apiBase,
+    method: 'GET',
+    path: `/repos/${owner}/${repo}/git/blobs/${sha}`,
+    token,
+    signal,
+  });
+  const data = response.data;
+  if (data === null || typeof data !== 'object' || typeof data.content !== 'string') {
+    throw new GitHubError('GitHub returned an unexpected response for a blob');
+  }
+  return Buffer.from(data.content, data.encoding === 'base64' ? 'base64' : 'utf8');
+}
+
 export async function createTree({ apiBase, token, owner, repo, entries, signal }) {
   const response = await request({
     apiBase,
