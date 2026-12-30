@@ -13,9 +13,13 @@
   "files": [
     "index.js",
     "client.js",
+    "client.katex.js",
+    "client.mermaid.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg"
+    "icon.svg",
+    "LICENSE-katex.txt",
+    "LICENSE-mermaid.txt"
   ],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

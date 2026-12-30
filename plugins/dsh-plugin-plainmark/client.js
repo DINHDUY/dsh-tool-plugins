@@ -139,9 +139,21 @@ window.__ModuleLoader__.load({
           }
           if (found > 0) {
             flush();
+            const tex = text.slice(i + 1, found);
             const s = document.createElement('span');
-            s.className = 'plainmark-math';
-            s.textContent = text.slice(i + 1, found);
+            if (katexLib && !(currentRenderEditor && currentRenderEditor.exporting)) {
+              s.className = 'plainmark-math plainmark-math-rendered';
+              try {
+                s.innerHTML = katexLib.renderToString(tex, { displayMode: false, throwOnError: false, output: 'html' });
+              } catch (e) {
+                s.className = 'plainmark-math';
+                s.textContent = tex;
+              }
+            } else {
+              s.className = 'plainmark-math';
+              s.textContent = tex;
+              if (!katexLib) ensureKatex(currentRenderEditor);
+            }
             nodes.push(s);
             i = found + 1;
             continue;
@@ -374,6 +386,10 @@ window.__ModuleLoader__.load({
       return blocks;
     }
 
+    // Block kinds where pressing Enter at the end of the text starts a new
+    // section below instead of inserting a newline inside the block.
+    const NEW_SECTION_KINDS = new Set(['paragraph', 'heading', 'quote', 'table', 'hr']);
+
     function parseListItems(text) {
       const lines = text.split('\n');
       const items = [];
@@ -450,8 +466,141 @@ window.__ModuleLoader__.load({
       danger: 'Danger',
     };
 
+    /* ====================== vendored renderers (lazy) ======================= */
+
+    // KaTeX typesetting is loaded on demand the first time math appears in a
+    // document; waiting editors are re-rendered once the library is ready.
+    let katexLib = null;
+    let katexPromise = null;
+    const katexWaiters = new Set();
+    // Set while renderBlockEl runs so appendInline can reach the owning editor.
+    let currentRenderEditor = null;
+
+    function ensureKatex(editor) {
+      if (katexLib) return;
+      if (editor && typeof editor.renderAll === 'function') katexWaiters.add(editor);
+      if (katexPromise) return;
+      katexPromise = require.async('./client.katex.js').then(
+        (mod) => {
+          katexLib = (mod && mod.katex) || globalThis.katex || null;
+        },
+        () => { katexLib = null; }
+      ).then(() => {
+        const pending = Array.from(katexWaiters);
+        katexWaiters.clear();
+        for (const ed of pending) {
+          try {
+            ed.renderAll();
+            if (ed.activeIndex >= 0) {
+              const el = ed.activeEl && ed.activeEl();
+              if (el) el.focus({ preventScroll: true });
+            }
+          } catch (e) { /* editor was disposed while loading */ }
+        }
+      });
+    }
+
+    // Mermaid diagrams render asynchronously; results are cached by source text
+    // so unchanged diagrams re-render synchronously on every block redraw.
+    let mermaidLib = null;
+    let mermaidPromise = null;
+    const mermaidCache = new Map();
+    let mermaidSeq = 0;
+
+    function ensureMermaid() {
+      if (mermaidLib) return Promise.resolve(mermaidLib);
+      if (!mermaidPromise) {
+        mermaidPromise = require.async('./client.mermaid.js').then(
+          (mod) => {
+            mermaidLib = (mod && mod.mermaid) || globalThis.mermaid || null;
+            if (mermaidLib && typeof mermaidLib.initialize === 'function') {
+              try { mermaidLib.initialize({ startOnLoad: false, securityLevel: 'strict' }); } catch (e) { /* keep defaults */ }
+            }
+            return mermaidLib;
+          },
+          () => { mermaidLib = null; return null; }
+        );
+      }
+      return mermaidPromise;
+    }
+
+    function codePreEl(contentLines, lang) {
+      const pre = document.createElement('pre');
+      pre.className = 'plainmark-block plainmark-codeblock';
+      const code = document.createElement('code');
+      if (lang) code.className = 'language-' + lang;
+      code.textContent = contentLines.join('\n');
+      pre.appendChild(code);
+      return pre;
+    }
+
+    function appendDiagramError(wrap, message, t) {
+      const note = document.createElement('div');
+      note.className = 'plainmark-diagram-error';
+      note.textContent = t('diagramError') + ': ' + message;
+      wrap.appendChild(note);
+    }
+
+    function renderMermaidBlock(src, fallbackEl, t) {
+      const wrap = document.createElement('div');
+      wrap.className = 'plainmark-block plainmark-diagram';
+      const target = document.createElement('div');
+      target.className = 'plainmark-diagram-svg';
+      wrap.appendChild(target);
+      const cached = mermaidCache.get(src);
+      if (cached && cached.svg) {
+        target.innerHTML = cached.svg;
+        return wrap;
+      }
+      if (cached && cached.error) {
+        appendDiagramError(wrap, cached.error, t);
+        return wrap;
+      }
+      target.textContent = t('diagramRendering');
+      void fillMermaid(wrap, target, src, t, fallbackEl);
+      return wrap;
+    }
+
+    async function fillMermaid(wrap, target, src, t, fallbackEl) {
+      const lib = await ensureMermaid();
+      if (!lib) {
+        if (wrap.parentNode) wrap.replaceWith(fallbackEl);
+        return;
+      }
+      const cached = mermaidCache.get(src);
+      if (cached && (cached.svg || cached.error)) {
+        applyMermaidOutcome(wrap, target, cached, t);
+        return;
+      }
+      const id = 'plainmark-mmd-' + String(++mermaidSeq);
+      let outcome;
+      try {
+        const res = await lib.render(id, src);
+        outcome = { svg: (res && res.svg) || '' };
+      } catch (err) {
+        outcome = { error: err && err.message ? String(err.message) : String(err) };
+      }
+      if (!outcome.svg && !outcome.error) outcome = { error: 'empty render result' };
+      if (mermaidCache.size > 120) mermaidCache.delete(mermaidCache.keys().next().value);
+      mermaidCache.set(src, outcome);
+      if (!wrap.isConnected) return;
+      applyMermaidOutcome(wrap, target, outcome, t);
+    }
+
+    function applyMermaidOutcome(wrap, target, outcome, t) {
+      const existing = wrap.querySelector('.plainmark-diagram-error');
+      if (existing) existing.remove();
+      target.textContent = '';
+      if (outcome.svg) {
+        target.innerHTML = outcome.svg;
+        return;
+      }
+      appendDiagramError(wrap, outcome.error || 'unknown error', t);
+    }
+
     function renderBlockEl(block, editor) {
       const t = editor && editor.t ? editor.t : (k) => k;
+      currentRenderEditor = editor || null;
       switch (block.kind) {
         case 'heading': {
           const el = document.createElement('h' + block.level);
@@ -540,22 +689,29 @@ window.__ModuleLoader__.load({
           if (content.length && /^ {0,3}(`{3,}|~{3,})\s*$/.test(content[content.length - 1])) {
             content = content.slice(0, -1);
           }
-          const pre = document.createElement('pre');
-          pre.className = 'plainmark-block plainmark-codeblock';
-          const code = document.createElement('code');
-          if (block.lang) code.className = 'language-' + block.lang;
-          code.textContent = content.join('\n');
-          pre.appendChild(code);
-          return pre;
+          if ((block.lang || '').toLowerCase() === 'mermaid' && !(editor && editor.exporting)) {
+            return renderMermaidBlock(content.join('\n'), codePreEl(content, block.lang), t);
+          }
+          return codePreEl(content, block.lang);
         }
         case 'math': {
           const lines = block.text.split('\n');
           let content = lines;
           if (content.length && /^\s*\$\$/.test(content[0])) content = content.slice(0, content[0].trim() === '$$' ? 1 : content.length);
           if (content.length && /^\s*\$\$\s*$/.test(content[content.length - 1])) content = content.slice(0, -1);
+          const tex = content.join('\n').replace(/^\s*\$\$|\$\$\s*$/g, '').trim();
           const div = document.createElement('div');
+          if (katexLib && !(editor && editor.exporting)) {
+            div.className = 'plainmark-block plainmark-mathblock plainmark-mathblock-rendered';
+            try {
+              div.innerHTML = katexLib.renderToString(tex, { displayMode: true, throwOnError: false, output: 'html' });
+              return div;
+            } catch (e) { /* typesetting failed; show the source instead */ }
+          } else if (!katexLib) {
+            ensureKatex(editor);
+          }
           div.className = 'plainmark-block plainmark-mathblock';
-          div.textContent = content.join('\n').replace(/^\s*\$\$|\$\$\s*$/g, '').trim();
+          div.textContent = tex;
           return div;
         }
         case 'table': {
@@ -823,6 +979,16 @@ window.__ModuleLoader__.load({
       }
 
       activate(idx, caretOffset) {
+        // Clicking away from an untouched empty new section discards it.
+        if (this.activeIndex >= 0 && this.activeIndex !== idx) {
+          const ab = this.blocks[this.activeIndex];
+          if (ab && ab.ephemeral && ab.text === '') {
+            const oldIdx = this.activeIndex;
+            this._dropEphemeral();
+            if (oldIdx < idx) idx -= 1;
+            if (idx < 0 || idx >= this.blocks.length) return;
+          }
+        }
         if (idx < 0 || idx >= this.blocks.length) return;
         if (idx === this.activeIndex) {
           const el = this.activeEl();
@@ -851,6 +1017,12 @@ window.__ModuleLoader__.load({
       deactivate() {
         if (this.activeIndex < 0) return;
         const idx = this.activeIndex;
+        const blk = this.blocks[idx];
+        // An untouched empty new section that lost focus is discarded entirely.
+        if (blk && blk.ephemeral && blk.text === '') {
+          this._dropEphemeral();
+          return;
+        }
         this.activeIndex = -1;
         const el = renderBlockEl(this.blocks[idx], this);
         el.dataset.idx = String(idx);
@@ -967,6 +1139,7 @@ window.__ModuleLoader__.load({
 
         if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
           if (block.kind === 'list' && this._continueList(e, el, idx, block)) return;
+          if (this._newSectionAtEnd(e, el, idx, block)) return;
           e.preventDefault();
           document.execCommand('insertText', false, '\n');
           return;
@@ -974,6 +1147,11 @@ window.__ModuleLoader__.load({
         if (e.key === 'Tab' && block.kind === 'list') {
           e.preventDefault();
           this._indentList(e.shiftKey, el, idx, block);
+          return;
+        }
+        if (e.key === 'Backspace' && !e.isComposing && block.ephemeral && block.text === '') {
+          e.preventDefault();
+          this._cancelEphemeral(idx);
           return;
         }
         if (e.key === 'Backspace' && block.kind === 'list') {
@@ -1059,6 +1237,79 @@ window.__ModuleLoader__.load({
           return true;
         }
         return false;
+      }
+
+      // Enter at the end of a section's text starts a fresh section below it.
+      _newSectionAtEnd(e, el, idx, block) {
+        if (e.isComposing) return false;
+        if (!NEW_SECTION_KINDS.has(block.kind)) return false;
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed) return false;
+        const text = el.innerText;
+        if (getCaretOffset(el) !== text.length) return false;
+        e.preventDefault();
+        if (block.ephemeral && block.text === '') {
+          this._cancelEphemeral(idx);
+          return true;
+        }
+        this._insertSectionAfter(idx);
+        return true;
+      }
+
+      _insertSectionAfter(idx) {
+        const b = this.blocks[idx];
+        const lines = this.source.split('\n');
+        // Three blank lines go in after the section: the middle one becomes the
+        // caret position (a temporary empty paragraph); the two outer ones make
+        // sure blank-line separators exist on both sides once text is typed in.
+        const inserted = lines.slice(0, b.end + 1).concat('', '', '').concat(lines.slice(b.end + 1));
+        this.source = inserted.join('\n');
+        this.blocks.splice(idx + 1, 0, {
+          kind: 'paragraph',
+          text: '',
+          start: b.end + 2,
+          end: b.end + 2,
+          ephemeral: true,
+        });
+        for (let k = idx + 2; k < this.blocks.length; k++) {
+          this.blocks[k].start += 3;
+          this.blocks[k].end += 3;
+        }
+        this.renderAll();
+        this.activate(idx + 1, 0);
+        const el = this.activeEl();
+        if (el) el.scrollIntoView({ block: 'nearest' });
+        this._emit();
+        this._saveSoon();
+      }
+
+      // Remove the placeholder lines of an untouched empty new section,
+      // restoring the source exactly as it was before the section was created.
+      _dropEphemeral() {
+        const idx = this.activeIndex;
+        const b = idx >= 0 ? this.blocks[idx] : null;
+        if (!b || !b.ephemeral) {
+          this.activeIndex = -1;
+          return;
+        }
+        const lines = this.source.split('\n');
+        this.source = lines.slice(0, b.start - 1).concat(lines.slice(b.end + 2)).join('\n');
+        this.blocks = parseBlocks(this.source);
+        this.activeIndex = -1;
+        this.renderAll();
+        this._emit();
+        this._save();
+      }
+
+      // Enter/Backspace inside an untouched empty new section cancels it and
+      // puts the caret back at the end of the section above.
+      _cancelEphemeral(idx) {
+        this.activeIndex = idx;
+        this._dropEphemeral();
+        const prev = idx - 1;
+        if (prev >= 0 && this.blocks[prev]) {
+          this.activate(prev, this.blocks[prev].text.length);
+        }
       }
 
       _handleInput() {
@@ -1384,7 +1635,13 @@ window.__ModuleLoader__.load({
 
       exportHtml() {
         const holder = document.createElement('div');
-        this.blocks.forEach((block) => holder.appendChild(renderBlockEl(block, this)));
+        // Exported documents are static: keep math and diagrams as source there.
+        this.exporting = true;
+        try {
+          this.blocks.forEach((block) => holder.appendChild(renderBlockEl(block, this)));
+        } finally {
+          this.exporting = false;
+        }
         const title = this.fileName.replace(/\.(md|markdown|txt)$/i, '') || 'Document';
         return '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n' +
           '<meta name="viewport" content="width=device-width, initial-scale=1">\n' +
@@ -1548,6 +1805,14 @@ window.__ModuleLoader__.load({
       '.plainmark-hr { border: none; border-top: 1px solid var(--dsw-alias-border-l1); margin: 1.5em auto; }',
       '.plainmark-math { font-style: italic; background: var(--dsw-alias-bg-layer-2); border-radius: 4px; padding: 1px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }',
       '.plainmark-mathblock { text-align: center; font-size: 1.15em; margin: 1em auto; font-style: italic; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; }',
+      '.plainmark-mathblock-rendered { font-style: normal; font-family: inherit; white-space: normal; }',
+      '.plainmark-mathblock-rendered .katex-display { margin: 0.35em 0; }',
+      '.plainmark-math-rendered { font-style: normal; background: none; padding: 0; font-family: inherit; font-size: 1em; }',
+      '.plainmark-diagram { margin: 0.8em auto; }',
+      '.plainmark-diagram-svg { overflow-x: auto; }',
+      '.plainmark-diagram-svg:empty { display: none; }',
+      '.plainmark-diagram-svg svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }',
+      '.plainmark-diagram-error { color: var(--dsw-alias-state-error-primary); font-size: 0.85em; margin-top: 4px; overflow-wrap: break-word; }',
       '.plainmark-wikilink { color: var(--dsw-alias-brand-primary); border-bottom: 1px dashed var(--dsw-alias-brand-primary); }',
       '.plainmark-fnref { color: var(--dsw-alias-brand-primary); font-size: 0.75em; vertical-align: super; }',
       '.plainmark-footnote { color: var(--dsw-alias-label-secondary); font-size: 0.92em; }',
@@ -2070,7 +2335,10 @@ window.__ModuleLoader__.load({
 
       const runCommand = (name) => {
         const ed = editorRef.current;
-        if (ed) ed.command(name);
+        if (!ed) return;
+        // No block active yet (nothing clicked into): start from the first one.
+        if (ed.activeIndex < 0 && ed.blocks.length) ed.activate(0, 0);
+        ed.command(name);
       };
 
       const flashSaveMsg = (msg) => {
@@ -2236,6 +2504,9 @@ window.__ModuleLoader__.load({
           title: o.title != null ? o.title : t(key),
           'aria-label': o.title != null ? o.title : t(key),
           'aria-pressed': o.pressed != null ? String(!!o.pressed) : undefined,
+          // Keep editor focus: taking focus on mousedown would blur the active
+          // block, which deactivates it before the click handler runs.
+          onMouseDown: (e) => { if (e.button === 0) e.preventDefault(); },
           onClick: o.onClick,
           style: o.style,
         }, label);
@@ -2777,12 +3048,16 @@ window.__ModuleLoader__.load({
         helpSecCode: 'Code',
         helpFence: 'Fenced code block — the tag after the fence labels the language',
         helpSecMath: 'Math',
-        helpMathNote: 'Math shows as styled source; full KaTeX typesetting is not bundled.',
+        helpMathNote: 'Math is typeset with KaTeX — place the caret on a formula to edit its LaTeX source.',
+        diagramRendering: 'Rendering diagram…',
+        diagramError: 'Diagram error',
         helpMathInline: 'Inline math with single dollar signs',
         helpMathBlock: 'Display math between double dollar signs',
         helpMathMatrix: 'Matrices and summations in LaTeX',
         helpSecDiagrams: 'Diagrams',
-        helpDiagramNote: 'Diagram source renders as a code block; live Mermaid rendering is not included.',
+        helpDiagramNote: 'Diagrams are rendered with Mermaid — place the caret on a diagram to edit its source.',
+        diagramRendering: '正在渲染图表…',
+        diagramError: '图表错误',
         helpFlowchart: 'Flowchart — Mermaid source in a fenced block',
         helpSequence: 'Sequence diagram',
         exportHtml: 'Export standalone HTML',
