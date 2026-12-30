@@ -1,0 +1,3 @@
+- insert:
+    - id: plainmark
+      name: 'dsh-plugin-plainmark'

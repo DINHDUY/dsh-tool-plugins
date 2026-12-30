@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Plainmark (Markdown) editor",
+    "description": "Single in-place Markdown editor: formatting renders as you type, syntax appears only at the caret, with GFM, outline, and Markdown/HTML/PDF export."
+  }
+}

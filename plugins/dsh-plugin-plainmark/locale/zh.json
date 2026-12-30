@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Plainmark（Markdown）编辑器",
+    "description": "单一只读即写的 Markdown 编辑器：边输入边渲染格式，仅在光标所在行显示语法，支持 GFM、大纲以及 Markdown/HTML/PDF 导出。"
+  }
+}
