@@ -12,6 +12,7 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 2. Choose **Add plugin** and paste the plugin's install spec:
 
    - **@local/plugin-publisher-v2** v2.0.0 — `github:DINHDUY/dsh-tool-plugins#path:/plugins/plugin-publisher-v2`
+   - **dsh-plugin-plainmark** v1.0.0 — `github:DINHDUY/dsh-tool-plugins#path:/plugins/dsh-plugin-plainmark`
 
    The plain repository URL https://github.com/DINHDUY/dsh-tool-plugins lists every plugin; the spec above selects one package inside the workspace.
 
@@ -27,9 +28,30 @@ Publishes one or more local DeepSeek Harness plugin folders to a single GitHub r
 - **Type:** Web panel bundle (Host + Client)
 - **Install:** `github:DINHDUY/dsh-tool-plugins#path:/plugins/plugin-publisher-v2`
 
+### dsh-plugin-plainmark v1.0.0
+
+Plainmark (Markdown) editor: single in-place panel with continuous rendering and Markdown/HTML/PDF export
+
+- **Directory:** `plugins/dsh-plugin-plainmark/`
+- **Type:** Web panel bundle (Host + Client)
+- **Install:** `github:DINHDUY/dsh-tool-plugins#path:/plugins/dsh-plugin-plainmark`
+
 ## Workspace layout
 
 - plugins/
+  - dsh-plugin-plainmark/
+    - locale/
+      - en.json
+      - zh.json
+    - client.js
+    - client.katex.js
+    - client.mermaid.js
+    - cordis.patch.yml
+    - icon.svg
+    - index.js
+    - LICENSE-katex.txt
+    - LICENSE-mermaid.txt
+    - package.json
   - plugin-publisher-v2/
     - locale/
       - en.json
