@@ -14,9 +14,20 @@
  *   package-name uniqueness, credential, repository name, generated
  *   documents) and returns the exact plan — no writes happen on GitHub.
  * - `publishPlugin` re-validates through the same plan builder, creates the
- *   repository when missing, pushes the whole workspace as one commit through
- *   the git data API, and optionally enables GitHub Pages for the generated
- *   `docs/` showcase.
+ *   repository when missing, and pushes the workspace through the git data
+ *   API — as one commit — then optionally enables GitHub Pages for the
+ *   generated `docs/` showcase.
+ *
+ * Pushing is always a single-commit operation, whatever the repository state:
+ *
+ * - existing branch: the branch tree is pulled, the selection is merged over
+ *   it (unchanged files reuse the remote blob/tree shas), and the delta lands
+ *   as one commit whose parent is the current head (`refreshWorkspaceOnce`).
+ * - brand-new empty repository: GitHub answers every git-database call with
+ *   409 "Git Repository is empty" until the repository has its first commit,
+ *   so one seed file goes through the contents API and the rest of the
+ *   workspace is merged over that commit through the git data API — at most
+ *   two commits in total instead of one commit per file.
  *
  * Both phases share `buildPublishPlan`, so the prepared plan and the pushed
  * commit can never diverge. The credential is supplied per call by the Host
@@ -33,10 +44,15 @@ import {
   branchState,
   createRepo,
   uploadTree,
+  createBlob,
+  createTree,
   createCommit,
   createRef,
+  getBranchSha,
+  getCommitTree,
+  listTreeRecursive,
+  updateRef,
   putFile,
-  getContentSha,
   enablePages,
 } from './github.js';
 import { inspectFolder, collectPluginFiles, readManifest } from './bundle-scan.js';
@@ -469,10 +485,13 @@ export async function preparePublish(args, config, signal) {
 // ---------------------------------------------------------------------------
 
 /**
- * Create (when missing) or refresh the workspace repository, push the whole
- * file set, and optionally enable GitHub Pages. Refuses to overwrite a branch
- * that already has commits unless the update option asks for an in-place
- * refresh.
+ * Create (when missing) or refresh the workspace repository, push the file
+ * set as a single commit, and optionally enable GitHub Pages. Refuses to
+ * overwrite a branch that already has commits unless the update option asks
+ * for an in-place refresh: the update pulls the branch tree, merges the
+ * selection over it, and appends one commit through the git data API. A
+ * brand-new empty repository receives one seed file through the contents API
+ * (the only call GitHub accepts there) and merges the rest the same way.
  * @param {object} args - same shape as preparePublish
  * @param {{ apiBase: string }} config
  * @param {AbortSignal} [signal]
@@ -532,10 +551,12 @@ export async function publishPlugin(args, config, signal, onProgress) {
     viaContents = true;
   }
 
-  // Push the workspace. An update refreshes an existing branch in place
-  // through the contents API; a missing branch on a non-empty repository gets
-  // the whole workspace as a single commit through the git data API; an empty
-  // repository is initialized file by file through the contents API.
+  // Push the workspace — always as a single commit. An update merges the
+  // selection into the existing branch tree through the git data API; a
+  // brand-new empty repository gets one seed file through the contents API
+  // (the only call GitHub accepts on a zero-commit repository) and merges
+  // the rest over that commit through the git data API; a missing branch on
+  // a non-empty repository gets the whole workspace as one fresh commit.
   const names = p.pluginSummaries.map((plugin) => plugin.name);
   const label = names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} +${names.length - 3} more`;
   const commitMessage = `Publish ${label} to the ${owner}/${repo} workspace via DeepSeek Harness plugin-publisher-v2`;
@@ -543,12 +564,40 @@ export async function publishPlugin(args, config, signal, onProgress) {
   let effectiveBranch = branch;
   let updatedFiles = files.size;
   if (updateMode) {
-    const refresh = await refreshRepoViaContents({ apiBase, token, owner, repo, branch, files, signal, onProgress });
-    commitSha = refresh.lastSha;
+    const refresh = await refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files, message: commitMessage, signal, onProgress });
+    commitSha = refresh.commitSha;
     updatedFiles = refresh.updated;
   } else if (viaContents) {
     effectiveBranch = defaultBranch !== null ? defaultBranch : branch;
-    commitSha = await pushWorkspaceViaContents({ apiBase, token, owner, repo, files, message: commitMessage, signal, onProgress });
+    const sorted = [...files.keys()].sort();
+    const seedPath = sorted[0];
+    const seed = await putFile({
+      apiBase,
+      token,
+      owner,
+      repo,
+      path: seedPath,
+      content: files.get(seedPath),
+      message: commitMessage,
+      signal,
+    });
+    if (seed !== null && typeof seed === 'object' && seed.commit !== null && typeof seed.commit.sha === 'string') {
+      commitSha = seed.commit.sha;
+    }
+    if (sorted.length > 1) {
+      const refresh = await refreshWorkspaceOnce({
+        apiBase,
+        token,
+        owner,
+        repo,
+        branch: effectiveBranch,
+        files,
+        message: `Add the ${owner}/${repo} workspace content via DeepSeek Harness plugin-publisher-v2`,
+        signal,
+        onProgress,
+      });
+      if (refresh.commitSha !== null) commitSha = refresh.commitSha;
+    }
   } else {
     const tree = await uploadTree({
       apiBase,
@@ -622,76 +671,145 @@ export async function publishPlugin(args, config, signal, onProgress) {
 // ---------------------------------------------------------------------------
 
 /**
- * Give an empty repository its first content through the contents API: one
- * PUT per file, the first carrying the publish message. Never rewrites
- * history — each file becomes its own commit.
- * @returns {Promise<string | null>} the sha of the last commit created
+ * Refresh an existing branch in place as ONE commit through the git data API:
+ * pull the branch head and its full recursive tree, merge the planned
+ * workspace files over it, upload only the blobs that actually changed
+ * (unchanged files reuse the remote blob and tree shas), create a single
+ * commit whose parent is the current head, and fast-forward the branch ref.
+ *
+ * This is the "pull, add the selection, push once" path: nothing is written
+ * until the remote tree has been read, and the whole merge — the selection
+ * plus every remote file the selection does not carry — lands as one appended
+ * commit. History is never rewritten, and files the current selection does
+ * not carry are kept, so a workspace can accumulate plugins across publishes.
+ *
+ * @param {object} params
+ * @param {Map<string, Buffer>} params.files - the planned workspace file set
+ * @param {string} params.message - commit message for the merge commit
+ * @param {(done: number, total: number) => void} [params.onProgress]
+ * @returns {Promise<{ commitSha: string | null, updated: number, unchanged: number }>}
+ *   `commitSha` is null when nothing changed (no commit was created).
  */
-async function pushWorkspaceViaContents({ apiBase, token, owner, repo, files, message, signal, onProgress }) {
-  const sorted = [...files.keys()].sort();
-  const total = sorted.length;
-  let lastSha = null;
-  for (let index = 0; index < total; index += 1) {
-    const path = sorted[index];
-    const data = await putFile({
-      apiBase,
-      token,
-      owner,
-      repo,
-      path,
-      content: files.get(path),
-      message: index === 0 ? message : `Add ${path}`,
-      signal,
-    });
-    if (data !== null && typeof data === 'object' && data.commit !== null && typeof data.commit.sha === 'string') {
-      lastSha = data.commit.sha;
-    }
-    if (onProgress) onProgress(index + 1, total);
+async function refreshWorkspaceOnce({ apiBase, token, owner, repo, branch, files, message, signal, onProgress }) {
+  // 1. Pull the branch state: head commit and its full recursive tree.
+  const headSha = await getBranchSha({ apiBase, token, owner, repo, branch, signal });
+  if (headSha === null) {
+    throw new PublisherError(`the branch ${branch} of ${owner}/${repo} disappeared while publishing`);
   }
-  return lastSha;
-}
+  const remoteTreeSha = await getCommitTree({ apiBase, token, owner, repo, sha: headSha, signal });
+  const remoteEntries = await listTreeRecursive({ apiBase, token, owner, repo, tree: remoteTreeSha, signal });
 
-/**
- * Refresh an existing repository in place: push every workspace file through
- * the contents API, skipping files whose content already matches the branch
- * and updating (or creating) the rest. History is never rewritten — each
- * changed file becomes its own commit on top of the current branch head.
- * Files the current selection does not carry are kept, so a workspace can
- * accumulate plugins across publishes.
- * @returns {Promise<{ lastSha: string | null, updated: number }>}
- */
-async function refreshRepoViaContents({ apiBase, token, owner, repo, branch, files, signal, onProgress }) {
+  // 2. Classify: every planned file either matches the branch (the remote
+  //    entry is kept untouched) or joins the change set.
+  /** @type {Map<string, { mode: string, type: string, sha: string }>} remote leaf entries by path */
+  const remoteLeaves = new Map();
+  /** @type {Map<string, string>} remote subtree sha by directory path */
+  const remoteTreeShas = new Map();
+  for (const entry of remoteEntries) {
+    if (typeof entry.path !== 'string' || typeof entry.sha !== 'string') continue;
+    if (entry.type === 'tree') remoteTreeShas.set(entry.path, entry.sha);
+    else remoteLeaves.set(entry.path, entry);
+  }
+
   const sorted = [...files.keys()].sort();
   const total = sorted.length;
-  let lastSha = null;
-  let updated = 0;
+  /** @type {Array<{ path: string, content: Buffer }>} */
+  const changed = [];
+  let unchanged = 0;
   for (let index = 0; index < total; index += 1) {
     const path = sorted[index];
     const content = files.get(path);
-    const existingSha = await getContentSha({ apiBase, token, owner, repo, path, branch, signal });
-    if (existingSha !== null && existingSha === gitBlobSha(content)) {
-      if (onProgress) onProgress(index + 1, total);
-      continue;
+    const remote = remoteLeaves.get(path);
+    if (remote !== undefined && remote.sha === gitBlobSha(content)) {
+      unchanged += 1;
+    } else {
+      changed.push({ path, content });
     }
-    const data = await putFile({
-      apiBase,
-      token,
-      owner,
-      repo,
-      path,
-      content,
-      message: existingSha !== null ? `Update ${path}` : `Add ${path}`,
-      sha: existingSha,
-      branch,
-      signal,
-    });
-    if (data !== null && typeof data === 'object' && data.commit !== null && typeof data.commit.sha === 'string') {
-      lastSha = data.commit.sha;
-    }
-    updated += 1;
     if (onProgress) onProgress(index + 1, total);
   }
-  return { lastSha, updated };
+  if (changed.length === 0) {
+    return { commitSha: null, updated: 0, unchanged };
+  }
+
+  // 3. Upload only the blobs that actually changed.
+  /** @type {Map<string, string>} path -> new blob sha */
+  const newBlobShas = new Map();
+  for (const { path, content } of changed) {
+    newBlobShas.set(path, await createBlob({ apiBase, token, owner, repo, content, signal }));
+  }
+
+  // 4. Build the merged tree: start from every remote leaf (kept verbatim, so
+  //    remote-only files and their modes survive), overlay the change set.
+  //    A directory whose subtree holds no change keeps its remote tree sha.
+  const root = { dirs: new Map(), files: new Map() };
+  /** @type {Set<string>} directory paths that must be recreated ('' = root) */
+  const dirtyDirs = new Set(['']);
+  const markPathDirty = (filePath) => {
+    const segments = filePath.split('/');
+    dirtyDirs.add('');
+    let prefix = '';
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      prefix = prefix === '' ? segments[i] : `${prefix}/${segments[i]}`;
+      dirtyDirs.add(prefix);
+    }
+  };
+  const dirNodeFor = (filePath) => {
+    let node = root;
+    for (const segment of filePath.split('/')) {
+      // A remote file where the selection needs a directory: the directory wins.
+      if (node.files.has(segment)) node.files.delete(segment);
+      if (!node.dirs.has(segment)) node.dirs.set(segment, { dirs: new Map(), files: new Map() });
+      node = node.dirs.get(segment);
+    }
+    return node;
+  };
+  for (const [path, leaf] of remoteLeaves) {
+    const segments = path.split('/');
+    const name = segments.pop();
+    const parent = segments.length === 0 ? root : dirNodeFor(segments.join('/'));
+    parent.files.set(name, leaf);
+  }
+  for (const { path } of changed) {
+    const segments = path.split('/');
+    const name = segments.pop();
+    const parent = segments.length === 0 ? root : dirNodeFor(segments.join('/'));
+    // A remote subtree where the selection needs a file: the file wins.
+    if (parent.dirs.has(name)) parent.dirs.delete(name);
+    parent.files.set(name, { mode: '100644', type: 'blob', sha: newBlobShas.get(path) });
+    markPathDirty(path);
+  }
+
+  // 5. Upload bottom-up: directories present on the remote with no change
+  //    anywhere inside reuse their remote tree sha; the rest are recreated
+  //    from their merged children.
+  const mustRecreate = (dirPath) => {
+    for (const dirty of dirtyDirs) {
+      if (dirty === dirPath || dirty.startsWith(`${dirPath}/`)) return true;
+    }
+    return false;
+  };
+  async function buildTree(node, dirPath) {
+    /** @type {Array<{ path: string, mode: string, type: string, sha: string }>} */
+    const entries = [];
+    for (const [name, child] of node.dirs) {
+      const childPath = dirPath === '' ? name : `${dirPath}/${name}`;
+      const sha = !mustRecreate(childPath) && remoteTreeShas.has(childPath)
+        ? remoteTreeShas.get(childPath)
+        : await buildTree(child, childPath);
+      entries.push({ path: name, mode: '040000', type: 'tree', sha });
+    }
+    for (const [name, leaf] of node.files) {
+      entries.push({ path: name, mode: leaf.mode, type: leaf.type, sha: leaf.sha });
+    }
+    if (entries.length === 0) throw new GitHubError('the merged tree is empty: nothing to commit');
+    return createTree({ apiBase, token, owner, repo, entries, signal });
+  }
+  const tree = await buildTree(root, '');
+
+  // 6. One commit on top of the current head, then fast-forward the branch.
+  const commit = await createCommit({ apiBase, token, owner, repo, message, tree, parents: [headSha], signal });
+  await updateRef({ apiBase, token, owner, repo, branch, sha: commit.sha, signal });
+  return { commitSha: commit.sha, updated: changed.length, unchanged };
 }
 
 /** Git blob object id (sha1) of a buffer — the value `git hash-object` reports. */

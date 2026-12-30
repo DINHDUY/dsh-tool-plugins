@@ -7,10 +7,11 @@
  *
  * - credential verification and the device flow (github.com endpoints)
  * - repository creation for a user account or an organization
- * - the git data API (blobs, trees, commits, refs) to push the whole
- *   workspace as one commit on an empty repository
- * - the contents API to initialize an empty repository or refresh one in
- *   place, file by file
+ * - the git data API (blobs, trees, commits, refs) to pull a branch tree,
+ *   merge a selection into it, and push the whole delta as one commit
+ * - the contents API to seed a brand-new empty repository, whose first
+ *   content GitHub only accepts through it (every git-database call on a
+ *   zero-commit repository answers 409 "Git Repository is empty")
  * - GitHub Pages enablement for a branch folder
  *
  * Errors are `GitHubError`s with a user-facing message plus the HTTP status,
@@ -326,7 +327,7 @@ export async function createRepo({ apiBase, token, owner, selfOwner, name, descr
 // Git data API: one commit carrying the whole folder
 // ---------------------------------------------------------------------------
 
-async function createBlob({ apiBase, token, owner, repo, content, signal }) {
+export async function createBlob({ apiBase, token, owner, repo, content, signal }) {
   const response = await request({
     apiBase,
     method: 'POST',
@@ -341,7 +342,7 @@ async function createBlob({ apiBase, token, owner, repo, content, signal }) {
   return response.data.sha;
 }
 
-async function createTree({ apiBase, token, owner, repo, entries, signal }) {
+export async function createTree({ apiBase, token, owner, repo, entries, signal }) {
   const response = await request({
     apiBase,
     method: 'POST',
@@ -405,13 +406,21 @@ export async function uploadTree({ apiBase, token, owner, repo, files, signal, o
   return upload(nested);
 }
 
-export async function createCommit({ apiBase, token, owner, repo, message, tree, signal }) {
+/**
+ * Create a commit object. `parents` (commit shas) makes the commit a child of
+ * existing history — the one-shot merge passes the current branch head so the
+ * push appends instead of rewriting. Without parents the commit is a root.
+ */
+export async function createCommit({ apiBase, token, owner, repo, message, tree, parents, signal }) {
+  /** @type {Record<string, unknown>} */
+  const body = { message, tree };
+  if (Array.isArray(parents) && parents.length > 0) body.parents = parents;
   const response = await request({
     apiBase,
     method: 'POST',
     path: `/repos/${owner}/${repo}/git/commits`,
     token,
-    body: { message, tree },
+    body,
     signal,
   });
   if (response.data === null || typeof response.data.sha !== 'string') {
@@ -432,37 +441,93 @@ export async function createRef({ apiBase, token, owner, repo, branch, sha, sign
   return response.data;
 }
 
-// ---------------------------------------------------------------------------
-// Contents API: the only way to give an empty repository its first content
-// ---------------------------------------------------------------------------
-
 /**
- * Read the blob sha of one file through the contents API, or null when the
- * file does not exist on `branch`. Lets the publisher tell "create" from
- * "update" when refreshing an existing repository in place.
- * @returns {Promise<string | null>}
+ * The commit sha a branch head points at, or null when the branch does not
+ * exist. The caller must know the repository is non-empty: on a zero-commit
+ * repository GitHub answers this call with 409 "Git Repository is empty".
  */
-export async function getContentSha({ apiBase, token, owner, repo, path, branch, signal }) {
-  const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-  const query = typeof branch === 'string' && branch !== '' ? `?ref=${encodeURIComponent(branch)}` : '';
+export async function getBranchSha({ apiBase, token, owner, repo, branch, signal }) {
   try {
     const response = await request({
       apiBase,
       method: 'GET',
-      path: `/repos/${owner}/${repo}/contents/${encodedPath}${query}`,
+      path: `/repos/${owner}/${repo}/git/ref/heads/${branch}`,
       token,
       signal,
     });
     const data = response.data;
-    if (data !== null && typeof data === 'object' && !Array.isArray(data) && typeof data.sha === 'string') {
-      return data.sha;
+    if (data !== null && typeof data === 'object' && data.object !== null && typeof data.object.sha === 'string') {
+      return data.object.sha;
     }
-    return null;
+    throw new GitHubError('GitHub returned an unexpected response for a branch reference');
   } catch (err) {
     if (err instanceof GitHubError && err.status === 404) return null;
     throw err;
   }
 }
+
+/** The root tree sha of a commit. */
+export async function getCommitTree({ apiBase, token, owner, repo, sha, signal }) {
+  const response = await request({
+    apiBase,
+    method: 'GET',
+    path: `/repos/${owner}/${repo}/git/commits/${sha}`,
+    token,
+    signal,
+  });
+  const data = response.data;
+  if (data === null || typeof data !== 'object' || data.tree === null || typeof data.tree !== 'object' || typeof data.tree.sha !== 'string') {
+    throw new GitHubError('GitHub returned an unexpected response for a commit');
+  }
+  return data.tree.sha;
+}
+
+/**
+ * List a tree recursively: every nested entry (blob, subtree, symlink,
+ * gitlink) with its full repository-relative path. Throws when GitHub
+ * truncated the listing — such a repository is too large to merge in one
+ * commit.
+ * @returns {Promise<Array<{ path: string, mode: string, type: string, sha: string }>>}
+ */
+export async function listTreeRecursive({ apiBase, token, owner, repo, tree, signal }) {
+  const response = await request({
+    apiBase,
+    method: 'GET',
+    path: `/repos/${owner}/${repo}/git/trees/${tree}?recursive=1`,
+    token,
+    signal,
+  });
+  const data = response.data;
+  if (data === null || typeof data !== 'object' || !Array.isArray(data.tree)) {
+    throw new GitHubError('GitHub returned an unexpected response for a tree');
+  }
+  if (data.truncated === true) {
+    throw new GitHubError('GitHub truncated the tree listing; the repository is too large to merge in one commit');
+  }
+  return data.tree;
+}
+
+/**
+ * Move an existing branch ref to a new commit. The commit must already exist
+ * and its history must contain the current head (the caller passes a commit
+ * created with the head as parent), so the update fast-forwards and never
+ * rewrites anything.
+ */
+export async function updateRef({ apiBase, token, owner, repo, branch, sha, signal }) {
+  const response = await request({
+    apiBase,
+    method: 'PATCH',
+    path: `/repos/${owner}/${repo}/git/refs/heads/${branch}`,
+    token,
+    body: { sha },
+    signal,
+  });
+  return response.data;
+}
+
+// ---------------------------------------------------------------------------
+// Contents API: the only way to give an empty repository its first content
+// ---------------------------------------------------------------------------
 
 /**
  * Create or update one file through the contents API. Unlike the git data API
