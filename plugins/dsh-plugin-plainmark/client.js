@@ -476,10 +476,26 @@ window.__ModuleLoader__.load({
     // Set while renderBlockEl runs so appendInline can reach the owning editor.
     let currentRenderEditor = null;
 
+    // Some host environments (e.g. sandboxed harnesses) hand the factory a
+    // module facade without chunk support. Math and diagrams then stay as
+    // styled source instead of breaking the editor mount with a TypeError.
+    let chunkSupportWarned = false;
+    function hasChunkSupport() {
+      return !!require && typeof require.async === 'function';
+    }
+    function warnChunkSupport() {
+      if (chunkSupportWarned) return;
+      chunkSupportWarned = true;
+      try {
+        console.warn('[plainmark] module loader has no require.async — math and diagrams will render as source');
+      } catch (e) { /* console unavailable */ }
+    }
+
     function ensureKatex(editor) {
       if (katexLib) return;
       if (editor && typeof editor.renderAll === 'function') katexWaiters.add(editor);
       if (katexPromise) return;
+      if (!hasChunkSupport()) { warnChunkSupport(); return; }
       katexPromise = require.async('./client.katex.js').then(
         (mod) => {
           katexLib = (mod && mod.katex) || globalThis.katex || null;
@@ -510,16 +526,21 @@ window.__ModuleLoader__.load({
     function ensureMermaid() {
       if (mermaidLib) return Promise.resolve(mermaidLib);
       if (!mermaidPromise) {
-        mermaidPromise = require.async('./client.mermaid.js').then(
-          (mod) => {
-            mermaidLib = (mod && mod.mermaid) || globalThis.mermaid || null;
-            if (mermaidLib && typeof mermaidLib.initialize === 'function') {
-              try { mermaidLib.initialize({ startOnLoad: false, securityLevel: 'strict' }); } catch (e) { /* keep defaults */ }
-            }
-            return mermaidLib;
-          },
-          () => { mermaidLib = null; return null; }
-        );
+        if (!hasChunkSupport()) {
+          warnChunkSupport();
+          mermaidPromise = Promise.resolve(null);
+        } else {
+          mermaidPromise = require.async('./client.mermaid.js').then(
+            (mod) => {
+              mermaidLib = (mod && mod.mermaid) || globalThis.mermaid || null;
+              if (mermaidLib && typeof mermaidLib.initialize === 'function') {
+                try { mermaidLib.initialize({ startOnLoad: false, securityLevel: 'strict' }); } catch (e) { /* keep defaults */ }
+              }
+              return mermaidLib;
+            },
+            () => { mermaidLib = null; return null; }
+          );
+        }
       }
       return mermaidPromise;
     }
@@ -961,7 +982,20 @@ window.__ModuleLoader__.load({
         const root = this.root;
         root.textContent = '';
         this.blocks.forEach((block, idx) => {
-          const el = idx === this.activeIndex ? this._rawEl(block) : renderBlockEl(block, this);
+          let el;
+          if (idx === this.activeIndex) {
+            el = this._rawEl(block);
+          } else {
+            try {
+              el = renderBlockEl(block, this);
+            } catch (e) {
+              // A block whose renderer fails must not take down the whole
+              // document; fall back to an editable source view of the block.
+              el = this._rawEl(block);
+              el.title = 'render error: ' + (e && e.message ? e.message : String(e));
+              el.classList.add('plainmark-render-error');
+            }
+          }
           el.dataset.idx = String(idx);
           root.appendChild(el);
         });
@@ -1813,6 +1847,7 @@ window.__ModuleLoader__.load({
       '.plainmark-diagram-svg:empty { display: none; }',
       '.plainmark-diagram-svg svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }',
       '.plainmark-diagram-error { color: var(--dsw-alias-state-error-primary); font-size: 0.85em; margin-top: 4px; overflow-wrap: break-word; }',
+      '.plainmark-render-error { outline: 1px dashed var(--dsw-alias-state-error-primary); outline-offset: -2px; }',
       '.plainmark-wikilink { color: var(--dsw-alias-brand-primary); border-bottom: 1px dashed var(--dsw-alias-brand-primary); }',
       '.plainmark-fnref { color: var(--dsw-alias-brand-primary); font-size: 0.75em; vertical-align: super; }',
       '.plainmark-footnote { color: var(--dsw-alias-label-secondary); font-size: 0.92em; }',

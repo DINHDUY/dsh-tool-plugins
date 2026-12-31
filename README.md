@@ -62,6 +62,7 @@ Plainmark (Markdown) editor: single in-place panel with continuous rendering and
       - github.js
       - publisher.js
       - repo-content.js
+      - settings-store.js
     - client.js
     - cordis.patch.yml
     - icon.svg

@@ -17,6 +17,13 @@
  * authenticated Connection fetch route; an agent-facing tool covers the
  * read-only inspection actions.
  *
+ * The panel also remembers its settings: every prepare/publish call stores
+ * the user inputs in src/settings-store.js — before publishing (status
+ * `preparing`/`publishing`) and after it (`published` with the result, or
+ * `failed` with the error) — so reopening the panel restores the latest
+ * settings and the last publish status instead of a blank form. The GitHub
+ * credential is never part of that saved state.
+ *
  * Security posture:
  * - The GitHub credential is supplied by the panel, verified once, and kept
  *   in this process's memory only. It is never written to disk, logged, or
@@ -35,6 +42,7 @@ import { objectConfig } from './src/config-schema.js';
 import { inspectFolder, scanRoot, listDirectory } from './src/bundle-scan.js';
 import { GitHubError, verifyToken, startDeviceFlow, pollDeviceFlow } from './src/github.js';
 import { PublisherError, preparePublish, publishPlugin } from './src/publisher.js';
+import { loadState, saveState, snapshotInputs, buildState } from './src/settings-store.js';
 
 const RPC_PATH = '/api/plugin-publisher-v2.rpc';
 const DEFAULT_API_BASE = 'https://api.github.com';
@@ -219,6 +227,11 @@ export function apply(ctx, config) {
       case 'account': {
         return { ok: true, account: auth.account, kind: auth.kind, scopes: auth.scopes, warnings: auth.warnings };
       }
+      case 'settings': {
+        // The saved settings and the last publish status (null when nothing
+        // was saved yet). Read-only; no account required.
+        return { ok: true, state: loadState() };
+      }
       case 'disconnect': {
         auth.token = null;
         auth.account = null;
@@ -266,19 +279,61 @@ export function apply(ctx, config) {
       }
       case 'prepare': {
         const token = requireAuth();
-        return await preparePublish({ ...args, token }, { apiBase: config.apiBase });
+        const inputs = snapshotInputs(args);
+        const startedAt = new Date().toISOString();
+        // Save the inputs BEFORE publishing: a flow that dies midway still
+        // leaves the panel able to reopen with the latest settings instead
+        // of a blank form.
+        saveState(buildState(inputs, { phase: 'preparing', startedAt }));
+        try {
+          return await preparePublish({ ...args, token }, { apiBase: config.apiBase });
+        } catch (err) {
+          const message =
+            err instanceof PublisherError || err instanceof GitHubError
+              ? err.message
+              : 'an unexpected error occurred; see the DeepSeek Harness logs';
+          saveState(buildState(inputs, { phase: 'failed', startedAt, finishedAt: new Date().toISOString(), error: message }));
+          throw err;
+        }
       }
       case 'publish': {
         const token = requireAuth();
-        const result = await publishPlugin(
-          { ...args, token },
-          { apiBase: config.apiBase },
-          undefined,
-          (done, total) => log.info('upload progress %d/%d files', done, total),
-        );
-        const pluginNames = result.result.plugins.map((plugin) => plugin.name).join(', ');
-        log.info('published %s (%s) to workspace %s (%d files)', pluginNames, result.result.repo.name, result.result.repo.url, result.result.files);
-        return result;
+        const inputs = snapshotInputs(args);
+        const startedAt = new Date().toISOString();
+        // Save before publishing: the inputs survive even if the process
+        // stops mid-push.
+        saveState(buildState(inputs, { phase: 'publishing', startedAt }));
+        try {
+          const result = await publishPlugin(
+            { ...args, token },
+            { apiBase: config.apiBase },
+            undefined,
+            (done, total) => log.info('upload progress %d/%d files', done, total),
+          );
+          const pluginNames = result.result.plugins.map((plugin) => plugin.name).join(', ');
+          log.info('published %s (%s) to workspace %s (%d files)', pluginNames, result.result.repo.name, result.result.repo.url, result.result.files);
+          // Save after publishing: the full result, so the panel reopens
+          // with the last publish status instead of a blank form.
+          saveState(
+            buildState(inputs, {
+              phase: 'published',
+              startedAt,
+              finishedAt: new Date().toISOString(),
+              result: result.result,
+              warnings: result.warnings,
+            }),
+          );
+          return result;
+        } catch (err) {
+          // Save the failure too: the inputs and the error message come back
+          // when the panel reopens.
+          const message =
+            err instanceof PublisherError || err instanceof GitHubError
+              ? err.message
+              : 'an unexpected error occurred; see the DeepSeek Harness logs';
+          saveState(buildState(inputs, { phase: 'failed', startedAt, finishedAt: new Date().toISOString(), error: message }));
+          throw err;
+        }
       }
       default: {
         return { ok: false, error: `unknown method: ${method}` };

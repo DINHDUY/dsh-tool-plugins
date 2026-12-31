@@ -14,6 +14,12 @@
 // All GitHub and filesystem work happens on the Host through the
 // /api/plugin-publisher-v2.rpc route registered by index.js; this module
 // only renders and calls it.
+//
+// The panel also remembers its settings: every prepare/publish call stores
+// the user inputs on the Host (src/settings-store.js) — before publishing
+// and after it, with the publish status — and the panel restores them on
+// open, so it comes back with the latest settings and last publish status
+// instead of a blank form.
 window.__ModuleLoader__.load({
   id: '@local/plugin-publisher-v2',
   factory(require) {
@@ -132,6 +138,9 @@ window.__ModuleLoader__.load({
         publish_copied: 'Copied',
         publish_again: 'Publish again',
         publish_open: 'Open on GitHub',
+        last_publish_done: 'Last publish: {repo} · {time}',
+        last_publish_failed: 'Last publish failed ({time}): {error}',
+        last_publish_interrupted: 'The previous publish did not finish; the settings below are the ones it used.',
       },
       zh: {
         'panel.label': '发布 v2',
@@ -237,6 +246,9 @@ window.__ModuleLoader__.load({
         publish_copied: '已复制',
         publish_again: '再次发布',
         publish_open: '在 GitHub 打开',
+        last_publish_done: '上次发布：{repo} · {time}',
+        last_publish_failed: '上次发布失败（{time}）：{error}',
+        last_publish_interrupted: '上一次发布未完成，以下是它使用的设置。',
       },
     };
 
@@ -490,8 +502,13 @@ window.__ModuleLoader__.load({
       const [publish, setPublish] = useState({ phase: 'idle' });
       const [elapsed, setElapsed] = useState(0);
       const [copiedKey, setCopiedKey] = useState(null);
+      // The last saved publish status (preparing/publishing/published/failed),
+      // restored from the Host when the panel opens.
+      const [lastStatus, setLastStatus] = useState(null);
 
-      // Initial load: panel configuration and any remembered account.
+      // Initial load: panel configuration, any remembered account, and the
+      // saved settings + last publish status, so the panel reopens with the
+      // latest settings instead of a blank form.
       useEffect(() => {
         (async () => {
           const cfg = await rpc('config');
@@ -499,6 +516,10 @@ window.__ModuleLoader__.load({
           const acc = await rpc('account');
           if (acc.ok && acc.account !== null) {
             setAccount({ account: acc.account, kind: acc.kind, scopes: acc.scopes, warnings: acc.warnings });
+          }
+          const saved = await rpc('settings');
+          if (saved.ok && saved.state !== null && typeof saved.state === 'object') {
+            hydrate(saved.state);
           }
         })();
       }, []);
@@ -588,6 +609,61 @@ window.__ModuleLoader__.load({
             update: false,
           };
         });
+      };
+
+      // Restore the saved settings and the last publish status into the
+      // panel. Restored folders are re-inspected so their compliance reports
+      // reflect the current state of the folders, not the state they had at
+      // the last publish.
+      const hydrate = (state) => {
+        const inputs = state.inputs !== null && typeof state.inputs === 'object' ? state.inputs : null;
+        if (inputs !== null) {
+          if (Array.isArray(inputs.paths)) {
+            const restored = inputs.paths.filter((item) => typeof item === 'string' && item.startsWith('/'));
+            if (restored.length > 0) {
+              setPaths(restored);
+              setFocus(restored[0]);
+              restored.forEach((path) => inspectPath(path));
+            }
+          }
+          setForm({
+            repo: typeof inputs.repo === 'string' ? inputs.repo : '',
+            owner: typeof inputs.owner === 'string' ? inputs.owner : '',
+            description: typeof inputs.description === 'string' ? inputs.description : '',
+            isPrivate: inputs.isPrivate === true,
+            license: typeof inputs.license === 'string' && inputs.license !== '' ? inputs.license : 'none',
+            branch: typeof inputs.branch === 'string' ? inputs.branch : '',
+            pages: inputs.pages === true,
+            readme: inputs.readme !== false,
+            gitignore: inputs.gitignore !== false,
+            update: inputs.update === true,
+          });
+        }
+        const status = state.status !== null && typeof state.status === 'object' ? state.status : null;
+        if (status === null) return;
+        setLastStatus(status);
+        if (status.phase === 'published' && status.result !== null && typeof status.result === 'object') {
+          // Reopen straight on the last publish result card.
+          setPublish({
+            phase: 'done',
+            startedAt: null,
+            result: status.result,
+            plan: null,
+            warnings: Array.isArray(status.warnings) ? status.warnings : [],
+            error: null,
+          });
+        } else if (status.phase === 'failed') {
+          setPublish({
+            phase: 'error',
+            startedAt: null,
+            result: null,
+            plan: null,
+            warnings: [],
+            error: typeof status.error === 'string' && status.error !== '' ? status.error : t('publish_failed'),
+          });
+        }
+        // 'preparing'/'publishing' mean the previous attempt never finished:
+        // the inputs above are the ones it used; the status line says so.
       };
 
       const addPath = (path) => {
@@ -721,8 +797,27 @@ window.__ModuleLoader__.load({
           const res = await rpc('publish', repoArgs());
           if (!res.ok) throw new Error(res.error);
           setPublish({ phase: 'done', startedAt, result: res.result, plan: prep.plan, warnings: res.warnings || [], error: null });
+          // The Host has already saved the new status; mirror it here so the
+          // status line matches the fresh result.
+          setLastStatus({
+            phase: 'published',
+            startedAt: null,
+            finishedAt: new Date().toISOString(),
+            error: null,
+            result: res.result,
+            warnings: res.warnings || [],
+          });
         } catch (err) {
-          setPublish((prev) => ({ ...prev, phase: 'error', error: String((err && err.message) || err) }));
+          const message = String((err && err.message) || err);
+          setPublish((prev) => ({ ...prev, phase: 'error', error: message }));
+          setLastStatus({
+            phase: 'failed',
+            startedAt: null,
+            finishedAt: new Date().toISOString(),
+            error: message,
+            result: null,
+            warnings: [],
+          });
         }
       };
 
@@ -762,6 +857,29 @@ window.__ModuleLoader__.load({
           ? account.account.login
           : '<owner>';
       const focusEntry = focus !== null ? reports[focus] : undefined;
+
+      // The last publish status line above the publish button: it tells the
+      // user what happened last time even before they touch anything.
+      const formatWhen = (iso) => {
+        if (typeof iso !== 'string' || iso === '') return '';
+        const date = new Date(iso);
+        return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+      };
+      const lastStatusLine = () => {
+        if (lastStatus === null) return null;
+        const when = formatWhen(typeof lastStatus.finishedAt === 'string' && lastStatus.finishedAt !== '' ? lastStatus.finishedAt : lastStatus.startedAt);
+        if (lastStatus.phase === 'published') {
+          const repoUrl =
+            lastStatus.result !== null && typeof lastStatus.result === 'object' && lastStatus.result.repo !== null && typeof lastStatus.result.repo === 'object'
+              ? lastStatus.result.repo.url
+              : '';
+          return t('last_publish_done', { repo: repoUrl, time: when });
+        }
+        if (lastStatus.phase === 'failed') {
+          return t('last_publish_failed', { time: when, error: typeof lastStatus.error === 'string' ? lastStatus.error : '' });
+        }
+        return t('last_publish_interrupted');
+      };
 
       return h(
         'div',
@@ -1171,6 +1289,7 @@ window.__ModuleLoader__.load({
         h(
           Section,
           { title: t('publish_heading') },
+          lastStatus !== null ? h('div', { className: 'pp-hint pp-margin' }, lastStatusLine()) : null,
           publish.phase === 'idle' || publish.phase === 'done' || publish.phase === 'error'
             ? h(
                 'div',
